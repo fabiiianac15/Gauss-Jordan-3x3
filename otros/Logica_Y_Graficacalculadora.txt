@@ -1,0 +1,1914 @@
+"""
+Logiva de la calculadora
+gauss_jordan.py
+===============
+Modulo de resolucion de sistemas de ecuaciones lineales 3x3
+mediante el metodo de eliminacion de Gauss-Jordan.
+
+Librerias utilizadas:
+    - numpy: operaciones matriciales eficientes y pivoteo parcial
+    - sympy: representacion simbolica, fracciones exactas y analisis algebraico
+    - fractions: manejo de fracciones racionales (libreria estandar)
+    - copy: copia profunda de estructuras de datos (libreria estandar)
+    - math: funciones matematicas auxiliares (libreria estandar)
+
+Proyecto educativo -- Algebra Lineal
+"""
+
+# --- Importaciones ---
+# numpy permite trabajar con arrays y hacer operaciones matriciales de forma
+# rapida y vectorizada, sin necesidad de recorrer elemento por elemento.
+import numpy as np
+
+# matrix_rank calcula el rango de una matriz, que indica cuantas ecuaciones
+# son realmente independientes en el sistema.
+from numpy.linalg import matrix_rank
+
+# Rational y nsimplify de sympy permiten representar numeros como fracciones
+# exactas (por ejemplo 1/3 en vez de 0.33333...), lo que es util para
+# mostrar resultados limpios. SympyMatrix se usa para calcular el
+# determinante de forma simbolica (sin errores de punto flotante).
+from sympy import Rational, nsimplify, Matrix as SympyMatrix
+
+# Fraction es la alternativa de la libreria estandar de Python para manejar
+# fracciones racionales. Se usa como respaldo cuando sympy no encuentra una
+# representacion simple.
+from fractions import Fraction
+
+# deepcopy permite crear una copia completamente independiente de una
+# estructura de datos, sin que modificar la copia afecte al original.
+from copy import deepcopy
+
+# math contiene funciones matematicas basicas (se importa como herramienta
+# auxiliar general).
+import math
+
+# json se usa para la serializacion de datos (por ejemplo, convertir la
+# matriz a un formato que se pueda enviar o almacenar).
+import json
+
+
+# ---------------------------------------------------------------------------
+# Constantes
+# ---------------------------------------------------------------------------
+
+# EPSILON es la tolerancia numerica. Cuando un numero es menor que este
+# valor en valor absoluto, lo consideramos como cero. Esto es necesario
+# porque las operaciones con numeros de punto flotante (decimales) acumulan
+# pequenos errores de redondeo (por ejemplo, 0.0000000001 en lugar de 0).
+EPSILON = 1e-10
+
+
+# ---------------------------------------------------------------------------
+# Funciones auxiliares de formato
+# ---------------------------------------------------------------------------
+# Estas funciones convierten los numeros resultantes de las operaciones
+# matriciales a representaciones legibles para el usuario: enteros, fracciones
+# o decimales cortos, segun lo que quede mas claro.
+
+def es_cero(val):
+    """
+    Determina si un valor de punto flotante es aproximadamente cero.
+
+    En aritmetica de punto flotante, una resta como 1/3 * 3 puede dar
+    0.9999999999 en vez de 1, o una eliminacion puede dejar 0.0000000001
+    en vez de 0. Por eso no comparamos con == 0, sino que verificamos
+    si el valor absoluto esta por debajo de EPSILON.
+    """
+    return abs(float(val)) < EPSILON
+
+
+def formato_numero(val):
+    """
+    Formatea un numero para visualizacion limpia.
+    Intenta mostrar como entero o fraccion simple cuando es posible.
+    Usa sympy.nsimplify para encontrar representaciones racionales.
+
+    El orden de intentos es:
+        1. Si es cero, devuelve '0'
+        2. Si es cercano a un entero (ej. 2.99999999), lo redondea
+        3. Intenta expresarlo como fraccion exacta con sympy
+        4. Como respaldo, usa Fraction de la libreria estandar
+        5. Si nada funciona, devuelve el decimal truncado
+    """
+    val = float(val)
+
+    # Caso trivial: el valor es practicamente cero
+    if es_cero(val):
+        return '0'
+
+    # Intentar como entero: si la diferencia entre el valor y su redondeo
+    # es despreciable, entonces era un entero (ej. 3.0000000001 -> 3)
+    if es_cero(val - round(val)):
+        return str(int(round(val)))
+
+    # Intentar como fraccion con sympy: nsimplify busca una expresion
+    # racional simple que represente el decimal. Por ejemplo,
+    # 0.333333 se convierte en 1/3. tolerance indica la precision.
+    try:
+        racional = nsimplify(val, tolerance=EPSILON, rational=True)
+        return str(racional)
+    except Exception:
+        pass
+
+    # Respaldo con Fraction (libreria estandar de Python):
+    # limit_denominator(100) evita fracciones con denominadores enormes
+    # que serian dificiles de leer (ej. 33333/100000 se simplifica a 1/3)
+    try:
+        frac = Fraction(val).limit_denominator(100)
+        if frac.denominator == 1:
+            return str(frac.numerator)
+        return f"{frac.numerator}/{frac.denominator}"
+    except Exception:
+        # Ultimo recurso: decimal con 4 cifras, quitando ceros de sobra
+        return f"{val:.4f}".rstrip('0').rstrip('.')
+
+
+def formato_fraccion_operacion(val):
+    """
+    Formatea un valor para usar en la descripcion de operaciones elementales.
+
+    Similar a formato_numero, pero orientado a los textos que describen
+    las operaciones de fila (ej. "F1 = F1 * 1/3"). Usa Fraction para
+    obtener fracciones simples y legibles.
+    """
+    val = float(val)
+
+    # Si es cero, devolvemos '0' directamente
+    if es_cero(val):
+        return '0'
+
+    # Si es entero (o muy cercano), lo mostramos sin decimales
+    if es_cero(val - round(val)):
+        return str(int(round(val)))
+
+    # Intentar representar como fraccion racional legible
+    try:
+        frac = Fraction(val).limit_denominator(100)
+        # Si el denominador es 1, es un entero
+        if frac.denominator == 1:
+            return str(frac.numerator)
+        num, den = frac.numerator, frac.denominator
+        # Normalizar el signo: el signo negativo va siempre arriba
+        if den < 0:
+            num, den = -num, -den
+        return f"{num}/{den}"
+    except Exception:
+        return f"{val:.4f}".rstrip('0').rstrip('.')
+
+
+# ---------------------------------------------------------------------------
+# Analisis algebraico con sympy
+# ---------------------------------------------------------------------------
+# Antes de iniciar el metodo de Gauss-Jordan, analizamos las propiedades
+# algebraicas del sistema usando sympy. Esto nos da informacion extra como
+# el determinante y los rangos, que sirven para confirmar el tipo de solucion
+# y enriquecer la respuesta educativa.
+
+def analizar_sistema_sympy(matriz):
+    """
+    Usa sympy para analizar propiedades algebraicas del sistema:
+    determinante, rango de coeficientes y rango de la aumentada.
+
+    El determinante indica si el sistema tiene solucion unica (det != 0).
+    Los rangos se usan para clasificar el sistema segun el teorema de
+    Rouche-Frobenius:
+        - rango(A) == rango(A|b) == 3  =>  solucion unica
+        - rango(A) == rango(A|b) < 3   =>  infinitas soluciones
+        - rango(A) < rango(A|b)        =>  sin solucion
+
+    Args:
+        matriz: lista 3x4 (coeficientes + terminos independientes)
+
+    Returns:
+        dict con determinante, rangos y clasificacion previa
+    """
+    # Construir la matriz de coeficientes como una Matrix de sympy.
+    # Usamos Rational(str(...)) para convertir cada numero a una fraccion
+    # exacta de sympy, evitando los errores de punto flotante.
+    # round(..., 10) limpia residuos de precision antes de la conversion.
+    coefs = SympyMatrix([
+        [Rational(str(round(matriz[i][j], 10))) for j in range(3)]
+        for i in range(3)
+    ])
+
+    # La matriz aumentada incluye tambien la columna de terminos independientes
+    aumentada = SympyMatrix([
+        [Rational(str(round(matriz[i][j], 10))) for j in range(4)]
+        for i in range(3)
+    ])
+
+    # Calcular el determinante de la submatriz de coeficientes (3x3).
+    # Si es distinto de cero, el sistema tiene solucion unica.
+    det_val = coefs.det()
+
+    # Rango: numero de filas linealmente independientes.
+    # El rango de la matriz de coeficientes y el de la aumentada nos
+    # permiten clasificar el sistema.
+    rango_coefs = coefs.rank()
+    rango_aumentada = aumentada.rank()
+
+    return {
+        'determinante': str(det_val),       # como string para mostrar en la interfaz
+        'det_float': float(det_val),        # como float para comparaciones numericas
+        'rango_coeficientes': rango_coefs,
+        'rango_aumentada': rango_aumentada
+    }
+
+
+# ---------------------------------------------------------------------------
+# Clase principal: GaussJordanSolver
+# ---------------------------------------------------------------------------
+# Esta clase encapsula todo el proceso de resolucion por Gauss-Jordan.
+# Recibe la matriz aumentada del sistema, ejecuta las operaciones elementales
+# de fila y registra cada paso con su explicacion correspondiente.
+#
+# El metodo de Gauss-Jordan se divide en dos fases:
+#   1. Eliminacion hacia adelante: se crean ceros debajo de cada pivote
+#      (se obtiene la forma escalonada)
+#   2. Sustitucion hacia atras: se crean ceros arriba de cada pivote
+#      (se obtiene la forma escalonada reducida / matriz identidad)
+#
+# La clase registra cada operacion para que la interfaz pueda mostrar
+# el procedimiento completo paso a paso.
+
+class GaussJordanSolver:
+    """
+    Implementa el metodo de Gauss-Jordan para resolver sistemas de
+    ecuaciones lineales 3x3.
+
+    Registra cada paso del proceso con:
+        - Titulo descriptivo de la operacion
+        - Notacion matematica de la operacion elemental
+        - Explicacion educativa detallada
+        - Estado completo de la matriz despues de la operacion
+        - Celdas resaltadas para visualizacion interactiva
+    """
+
+    def __init__(self, matriz_aumentada):
+        """
+        Inicializa el solver con la matriz aumentada del sistema.
+
+        Args:
+            matriz_aumentada: lista de 3 listas con 4 elementos cada una
+                [[a11, a12, a13, b1],
+                 [a21, a22, a23, b2],
+                 [a31, a32, a33, b3]]
+
+        La matriz aumentada combina los coeficientes y los terminos
+        independientes en una sola estructura. Las columnas 0-2 son
+        los coeficientes (x, y, z) y la columna 3 es el termino
+        independiente (b).
+        """
+        # Convertimos la lista a un array de numpy con tipo float64.
+        # float64 da 15-16 digitos de precision, suficiente para nuestros
+        # calculos. numpy nos permite operar sobre filas enteras a la vez
+        # de forma vectorizada (mas rapido que recorrer elemento a elemento).
+        self.m = np.array(matriz_aumentada, dtype=np.float64)
+
+        # Guardamos una copia del estado original por si se necesita despues
+        self.original = np.copy(self.m)
+
+        # Lista donde se almacenan todos los pasos del procedimiento.
+        # Cada paso es un diccionario con titulo, operacion, explicacion,
+        # matriz resultante y celdas resaltadas.
+        self.pasos = []
+
+        # Contador de pasos (se incrementa con cada operacion registrada)
+        self.num_paso = 0
+
+        # Ejecutar el analisis algebraico previo con sympy para obtener
+        # determinante y rangos antes de empezar las operaciones de fila
+        self.analisis = analizar_sistema_sympy(matriz_aumentada)
+
+    # -------------------------------------------------------------------
+    # Metodos auxiliares internos
+    # -------------------------------------------------------------------
+
+    def _resaltar_fila(self, fila):
+        """
+        Genera la lista de celdas a resaltar para una fila completa.
+
+        Devuelve una lista de diccionarios, uno por cada celda de la fila
+        (4 columnas: 3 coeficientes + 1 termino independiente).
+        La interfaz usa esta informacion para pintar las celdas modificadas
+        con un color diferente, facilitando la lectura del paso.
+        """
+        return [
+            {'row': int(fila), 'col': int(j), 'type': 'highlighted'}
+            for j in range(4)
+        ]
+
+    def _registrar_paso(self, titulo, operacion, explicacion, highlights=None):
+        """
+        Registra un paso del proceso con el estado actual de la matriz.
+
+        Cada paso queda como un diccionario con:
+            - num: numero secuencial del paso
+            - titulo: texto breve que resume la operacion
+            - operacion: notacion matematica (ej. "F1 = F1 * 1/3")
+            - explicacion: texto educativo detallado
+            - matriz: copia de la matriz en su estado actual (como lista,
+              no como numpy array, para que sea serializable a JSON)
+            - highlights: lista de celdas que deben resaltarse visualmente
+        """
+        self.pasos.append({
+            'num': self.num_paso,
+            'titulo': titulo,
+            'operacion': operacion,
+            'explicacion': explicacion,
+            'matriz': self.m.tolist(),  # numpy array -> lista nativa Python
+            'highlights': highlights or []
+        })
+        self.num_paso += 1
+
+    # -------------------------------------------------------------------
+    # Operaciones elementales de fila
+    # -------------------------------------------------------------------
+    # Existen 3 tipos de operaciones elementales de fila:
+    #   Tipo I:   Intercambiar dos filas (F_i <-> F_j)
+    #   Tipo II:  Multiplicar una fila por un escalar no nulo (F_i = k * F_i)
+    #   Tipo III: Sumar un multiplo de una fila a otra (F_i = F_i + k * F_j)
+    # Estas son las unicas operaciones permitidas porque no alteran la
+    # solucion del sistema (producen sistemas equivalentes).
+
+    def _intercambiar_filas(self, f1, f2):
+        """
+        Operacion elemental tipo I: intercambio de filas.
+
+        Se usa durante el pivoteo parcial para colocar el mayor valor
+        absoluto como pivote, mejorando la estabilidad numerica.
+        numpy permite intercambiar filas con indexacion avanzada
+        en una sola linea: self.m[[f1, f2]] = self.m[[f2, f1]]
+        """
+        # Intercambio vectorizado con numpy (opera sobre filas completas)
+        self.m[[f1, f2]] = self.m[[f2, f1]]
+
+        # Registrar el paso para mostrarlo en la interfaz
+        self._registrar_paso(
+            titulo=f'Intercambiamos F{f1+1} con F{f2+1}',
+            operacion=f'F{f1+1} <-> F{f2+1}',
+            explicacion=(
+                f'Intercambiamos la fila {f1+1} con la fila {f2+1} para colocar '
+                f'el mayor valor absoluto como pivote en la posicion '
+                f'[{f1+1}][{f1+1}]. Esto mejora la estabilidad numerica del calculo.'
+            ),
+            highlights=self._resaltar_fila(f1)
+        )
+
+    def _normalizar_fila(self, fila, pivote):
+        """
+        Operacion elemental tipo II: multiplicacion de fila por escalar.
+
+        Divide toda la fila entre el pivote para que el elemento diagonal
+        (el pivote) se convierta en 1. Tener un 1 en la diagonal es
+        necesario para poder eliminar los demas elementos de la columna.
+
+        La division se hace de forma vectorizada con numpy: se aplica
+        a todos los elementos de la fila a la vez.
+        """
+        # Calculamos el factor como 1/pivote para mostrarlo en la operacion
+        factor_str = formato_fraccion_operacion(1.0 / pivote)
+        pivote_str = formato_fraccion_operacion(pivote)
+
+        # Division vectorizada: numpy divide cada elemento de la fila
+        # entre el pivote de una sola vez
+        self.m[fila] = self.m[fila] / pivote
+
+        self._registrar_paso(
+            titulo=f'Normalizamos la fila {fila+1} (pivote = 1)',
+            operacion=f'F{fila+1} = F{fila+1} * {factor_str}',
+            explicacion=(
+                f'Dividimos toda la fila {fila+1} entre {pivote_str} para que '
+                f'el pivote en la posicion [{fila+1}][{fila+1}] sea igual a 1. '
+                f'Esta operacion es fundamental para poder eliminar los demas '
+                f'elementos de la columna.'
+            ),
+            highlights=self._resaltar_fila(fila)
+        )
+
+    def _eliminar_elemento(self, fila_destino, fila_pivote, col, fase='adelante'):
+        """
+        Operacion elemental tipo III: suma de multiplo de una fila a otra.
+
+        Elimina (hace cero) un elemento de la matrix sumando un multiplo
+        adecuado de la fila pivote a la fila destino.
+
+        El factor se calcula como el negativo del elemento a eliminar:
+            factor = -m[fila_destino][col]
+        Luego se hace: fila_destino = fila_destino + factor * fila_pivote
+
+        El parametro 'fase' indica si estamos en la eliminacion hacia
+        adelante (creando ceros abajo) o hacia atras (creando ceros arriba),
+        lo que cambia ligeramente el texto de la explicacion.
+        """
+        # El factor necesario para que el elemento en [fila_destino][col]
+        # se convierta en cero
+        factor = -self.m[fila_destino, col]
+
+        # Si ya es cero, no hay nada que hacer
+        if es_cero(factor):
+            return
+
+        # Preparar texto legible del factor para la explicacion
+        factor_abs_str = formato_fraccion_operacion(abs(factor))
+        var_names = ['x', 'y', 'z']
+
+        # Operacion vectorizada con numpy: se modifica toda la fila a la vez.
+        # Equivale a hacer: para cada columna j,
+        #   m[fila_destino][j] = m[fila_destino][j] + factor * m[fila_pivote][j]
+        self.m[fila_destino] = self.m[fila_destino] + factor * self.m[fila_pivote]
+
+        # Construir la cadena de texto de la operacion dependiendo del signo
+        # del factor (para que se lea "F2 = F2 - 3*F1" en vez de "F2 = F2 + (-3)*F1")
+        if factor >= 0:
+            op_str = (
+                f'F{fila_destino+1} = F{fila_destino+1} + '
+                f'{formato_fraccion_operacion(factor)} * F{fila_pivote+1}'
+            )
+        else:
+            op_str = (
+                f'F{fila_destino+1} = F{fila_destino+1} - '
+                f'{factor_abs_str} * F{fila_pivote+1}'
+            )
+
+        # Explicacion adaptada a la fase del algoritmo:
+        # En la fase de adelante, estamos creando la forma escalonada.
+        # En la fase de atras, estamos completando la forma escalonada reducida.
+        if fase == 'adelante':
+            expl = (
+                f'Hacemos cero el elemento en la posicion '
+                f'[{fila_destino+1}][{col+1}] restando {factor_abs_str} veces '
+                f'la fila {fila_pivote+1} a la fila {fila_destino+1}. Con esto '
+                f'eliminamos la variable {var_names[col]} de la ecuacion '
+                f'{fila_destino+1}, acercandonos a la forma escalonada.'
+            )
+        else:
+            expl = (
+                f'Hacemos cero el elemento en la posicion '
+                f'[{fila_destino+1}][{col+1}] restando {factor_abs_str} veces '
+                f'la fila {fila_pivote+1} de la fila {fila_destino+1}. Con esto '
+                f'eliminamos la variable {var_names[col]} de la ecuacion '
+                f'{fila_destino+1}, acercandonos a la forma escalonada reducida.'
+            )
+
+        self._registrar_paso(
+            titulo=f'Eliminamos la variable {var_names[col]} de la fila {fila_destino+1}',
+            operacion=op_str,
+            explicacion=expl,
+            highlights=self._resaltar_fila(fila_destino)
+        )
+
+    # -------------------------------------------------------------------
+    # Algoritmo principal
+    # -------------------------------------------------------------------
+    # El metodo resolver() ejecuta el algoritmo completo de Gauss-Jordan
+    # en tres fases:
+    #   Fase 1 - Eliminacion hacia adelante: recorre cada columna de
+    #            izquierda a derecha, colocando un 1 en la diagonal y
+    #            creando ceros debajo (forma escalonada).
+    #   Fase 2 - Sustitucion hacia atras: recorre las columnas de derecha
+    #            a izquierda, creando ceros arriba de cada pivote (forma
+    #            escalonada reducida / identidad).
+    # Si todo sale bien, la parte izquierda de la matriz se convierte en
+    # la identidad y los valores se leen directamente de la columna derecha.
+
+    def resolver(self):
+        """
+        Ejecuta el algoritmo de Gauss-Jordan completo.
+
+        Fases:
+            1. Eliminacion hacia adelante con pivoteo parcial
+               (forma escalonada)
+            2. Normalizacion de pivotes restantes
+            3. Sustitucion hacia atras
+               (forma escalonada reducida / identidad)
+
+        Returns:
+            dict con:
+                - tipo: 'unica', 'ninguna' o 'infinitas'
+                - valores: dict {x, y, z} formateados (solo si tipo == 'unica')
+                - pasos: lista completa de pasos detallados
+                - analisis: propiedades algebraicas (determinante, rangos)
+        """
+        # Caso especial: si toda la matriz es ceros, no hay nada que resolver.
+        # np.allclose compara cada elemento contra 0 con tolerancia EPSILON.
+        if np.allclose(self.m, 0, atol=EPSILON):
+            return {
+                'tipo': 'infinitas',
+                'pasos': [],
+                'analisis': self.analisis,
+                'error': 'Todos los valores son cero'
+            }
+
+        # -- Paso 0: Registrar la matriz aumentada inicial --
+        # Mostramos la matriz tal como la ingreso el usuario, antes de
+        # cualquier operacion. Este es el punto de partida del procedimiento.
+        self._registrar_paso(
+            titulo='Matriz aumentada inicial',
+            operacion='[A | b]',
+            explicacion=(
+                'Construimos la matriz aumentada del sistema de ecuaciones. '
+                'Las primeras 3 columnas corresponden a los coeficientes de las '
+                'variables x, y, z. La ultima columna (despues del separador) '
+                'corresponde a los terminos independientes.'
+            )
+        )
+
+        # -- FASE 1: Eliminacion hacia adelante --
+        # Recorremos cada columna (0, 1, 2) que corresponde a las
+        # variables x, y, z respectivamente.
+        for col in range(3):
+            # --- Pivoteo parcial ---
+            # Buscamos en la columna actual (desde la diagonal hacia abajo)
+            # el elemento con mayor valor absoluto. Lo usamos como pivote
+            # porque dividir entre un numero grande produce menos error
+            # numerico que dividir entre uno muy pequeno.
+            # np.abs() obtiene valores absolutos de toda la subcolumna,
+            # np.argmax() devuelve la posicion del maximo.
+            subcolumn = np.abs(self.m[col:, col])
+            max_idx = col + int(np.argmax(subcolumn))
+            max_val = abs(self.m[max_idx, col])
+
+            # Si el mayor valor es cero (o casi cero), toda la columna
+            # debajo de la diagonal es cero. No hay pivote valido y
+            # pasamos a la siguiente columna.
+            if es_cero(max_val):
+                continue
+
+            # Si el mejor pivote no esta en la fila de la diagonal,
+            # intercambiamos filas para colocarlo ahi
+            if max_idx != col:
+                self._intercambiar_filas(col, max_idx)
+
+            # Normalizar: dividir la fila del pivote entre el pivote
+            # para que el elemento diagonal se convierta en 1.
+            # Solo lo hacemos si el pivote no es ya 1 (evitamos
+            # operaciones innecesarias).
+            pivote = self.m[col, col]
+            if not es_cero(pivote) and not es_cero(pivote - 1):
+                self._normalizar_fila(col, pivote)
+
+            # Eliminar todos los elementos debajo del pivote.
+            # Recorremos las filas que estan debajo de la diagonal
+            # y hacemos cero el elemento que esta en la misma columna.
+            for fila in range(col + 1, 3):
+                if not es_cero(self.m[fila, col]):
+                    self._eliminar_elemento(fila, col, col, fase='adelante')
+
+        # -- Normalizar pivotes que aun no sean 1 --
+        # Despues de la eliminacion hacia adelante, puede haber pivotes
+        # que no se normalizaron (porque aparecieron en columnas
+        # posteriores). Los normalizamos aqui.
+        for col in range(3):
+            p = self.m[col, col]
+            if not es_cero(p) and not es_cero(p - 1):
+                self._normalizar_fila(col, p)
+
+        # -- FASE 2: Sustitucion hacia atras --
+        # Ahora recorremos las columnas de derecha a izquierda (2, 1, 0)
+        # y eliminamos los elementos que estan arriba de cada pivote.
+        # Esto convierte la forma escalonada en forma escalonada reducida
+        # (idealmente, la matriz identidad en las primeras 3 columnas).
+        for col in range(2, -1, -1):
+            # Si no hay pivote en esta columna, saltamos
+            if es_cero(self.m[col, col]):
+                continue
+            # Recorremos las filas por encima de la diagonal
+            for fila in range(col - 1, -1, -1):
+                if not es_cero(self.m[fila, col]):
+                    self._eliminar_elemento(fila, col, col, fase='atras')
+
+        # -- Determinar tipo de solucion --
+        # Analizamos la matriz reducida para clasificar el resultado
+        tipo = self._determinar_tipo()
+
+        # Construir el diccionario de resultado
+        resultado = {
+            'tipo': tipo,
+            'pasos': self.pasos,
+            'analisis': self.analisis
+        }
+
+        # Si la solucion es unica, extraemos los valores de x, y, z
+        # directamente de la ultima columna de la matriz reducida.
+        # En la forma escalonada reducida (identidad), la fila i tiene
+        # un 1 en la columna i y ceros en las demas, asi que el valor
+        # de la variable i esta en la columna 3 (termino independiente).
+        if tipo == 'unica':
+            # es_cero() convierte valores residuales a 0 limpio
+            x = 0.0 if es_cero(self.m[0, 3]) else float(self.m[0, 3])
+            y = 0.0 if es_cero(self.m[1, 3]) else float(self.m[1, 3])
+            z = 0.0 if es_cero(self.m[2, 3]) else float(self.m[2, 3])
+
+            # Formatear los valores para mostrar en la interfaz
+            resultado['valores'] = {
+                'x': formato_numero(x),
+                'y': formato_numero(y),
+                'z': formato_numero(z)
+            }
+
+            # Registrar el paso final indicando que se obtuvo la identidad
+            self._registrar_paso(
+                titulo='Matriz identidad obtenida - Solucion encontrada',
+                operacion='I | Solucion',
+                explicacion=(
+                    'La matriz ha sido reducida a la forma escalonada reducida '
+                    'por filas (forma de Gauss-Jordan). La parte izquierda es '
+                    'ahora la matriz identidad, lo que significa que cada fila '
+                    'nos da directamente el valor de una variable. La solucion '
+                    'se lee de la ultima columna.'
+                )
+            )
+            # Actualizar pasos en el resultado (incluye el paso final)
+            resultado['pasos'] = self.pasos
+
+        return resultado
+
+    def _determinar_tipo(self):
+        """
+        Determina el tipo de solucion del sistema una vez reducido.
+
+        Despues de aplicar Gauss-Jordan, la matriz puede quedar en uno
+        de estos estados:
+            - Identidad en las 3 columnas => solucion unica
+            - Fila [0 0 0 | c] con c != 0 => sin solucion (inconsistente)
+            - Filas de ceros [0 0 0 | 0] => infinitas soluciones
+
+        Estrategia:
+            1. Buscar filas inconsistentes: si los 3 coeficientes son cero
+               pero el termino independiente no, es una contradiccion (0 = c).
+            2. Contar cuantos unos hay en la diagonal (pivotes).
+            3. Confirmar con matrix_rank de numpy como verificacion extra.
+        """
+        # Paso 1: buscar filas inconsistentes (sin solucion)
+        for i in range(3):
+            # Verificar si los 3 coeficientes de esta fila son cero
+            coefs_cero = all(es_cero(self.m[i, j]) for j in range(3))
+            # Si los coeficientes son cero pero el termino independiente no,
+            # tenemos una ecuacion del tipo 0x + 0y + 0z = c, que es imposible
+            if coefs_cero and not es_cero(self.m[i, 3]):
+                return 'ninguna'
+
+        # Paso 2: contar pivotes (unos en la diagonal)
+        pivotes = sum(1 for i in range(3) if not es_cero(self.m[i, i]))
+
+        # Paso 3: confirmar con numpy calculando el rango de la submatriz
+        # de coeficientes. El rango nos dice cuantas ecuaciones son
+        # realmente independientes.
+        rango = int(matrix_rank(self.m[:, :3], tol=EPSILON))
+
+        # Si hay 3 pivotes y rango 3, el sistema tiene solucion unica.
+        # En cualquier otro caso, tiene infinitas soluciones.
+        if pivotes == 3 and rango == 3:
+            return 'unica'
+        return 'infinitas'
+
+
+# ---------------------------------------------------------------------------
+# Funcion de acceso rapido
+# ---------------------------------------------------------------------------
+# Esta funcion es la que usa la interfaz grafica para resolver un sistema.
+# Simplifica el uso del solver: recibe la matriz, crea la instancia y
+# devuelve el resultado completo en un solo paso.
+
+def resolver_sistema(matriz_3x4):
+    """
+    Resuelve un sistema de ecuaciones lineales 3x3 por Gauss-Jordan.
+
+    Es la funcion principal que llama la interfaz grafica. Internamente
+    crea un GaussJordanSolver, ejecuta el algoritmo y devuelve el resultado.
+
+    Args:
+        matriz_3x4: lista de 3 listas con 4 elementos cada una
+                    [[a11, a12, a13, b1], ...]
+
+    Returns:
+        dict con tipo de solucion, valores, pasos detallados y analisis
+    """
+    solver = GaussJordanSolver(matriz_3x4)
+    return solver.resolver()
+
+
+# ---------------------------------------------------------------------------
+# Verificacion con numpy (funcion complementaria)
+# ---------------------------------------------------------------------------
+# Esta funcion permite comprobar que la solucion obtenida es correcta,
+# sustituyendo los valores encontrados en las ecuaciones originales.
+# Si el residuo (diferencia) es muy pequeno, la solucion es correcta.
+
+def verificar_solucion_numpy(matriz_3x4, solucion):
+    """
+    Verifica una solucion sustituyendo en el sistema original usando numpy.
+
+    Hace la multiplicacion matricial A * x y compara con b.
+    Si la norma del vector residuo (A*x - b) es menor que EPSILON,
+    la solucion se considera verificada.
+
+    Args:
+        matriz_3x4: sistema original (lista 3x4)
+        solucion: dict con x, y, z (como strings numericos)
+
+    Returns:
+        dict con resultado de la verificacion
+    """
+    # Extraer la submatriz de coeficientes (3x3) y el vector b (3x1)
+    A = np.array([[matriz_3x4[i][j] for j in range(3)] for i in range(3)])
+    b = np.array([matriz_3x4[i][3] for i in range(3)])
+
+    # Convertir la solucion de strings a floats
+    x = np.array([
+        float(solucion['x']),
+        float(solucion['y']),
+        float(solucion['z'])
+    ])
+
+    # Multiplicacion matricial: A @ x calcula el producto matricial.
+    # El resultado deberia ser igual al vector b si la solucion es correcta.
+    resultado = A @ x
+
+    # El residuo es la norma euclidiana de la diferencia (A*x - b).
+    # Si es menor que EPSILON, la solucion es correcta.
+    residuo = np.linalg.norm(resultado - b)
+
+    return {
+        'Ax': resultado.tolist(),    # resultado de A*x como lista
+        'b': b.tolist(),             # vector b original como lista
+        'residuo': float(residuo),   # magnitud del error
+        'verificado': residuo < EPSILON  # True si la solucion es correcta
+    }
+
+
+# ---------------------------------------------------------------------------
+# Ejemplos predefinidos
+# ---------------------------------------------------------------------------
+# Estos son los tres sistemas de ejemplo que aparecen como botones en la
+# interfaz grafica. Cada uno representa uno de los tres casos posibles
+# de un sistema de ecuaciones lineales 3x3.
+
+EJEMPLOS = {
+    # Solucion unica: el determinante es distinto de cero, los tres planos
+    # se cruzan en un solo punto. La respuesta es x=2, y=3, z=-1.
+    'unica': {
+        'nombre': 'Solucion unica',
+        'matriz': [[2, 1, -1, 8], [-3, -1, 2, -11], [-2, 1, 2, -3]],
+        'descripcion': 'Sistema con determinante distinto de cero'
+    },
+    # Sin solucion: las ecuaciones se contradicen entre si. Al reducir
+    # la matriz aparece una fila [0 0 0 | c] con c distinto de cero,
+    # lo que equivale a decir 0 = c (imposible).
+    'ninguna': {
+        'nombre': 'Sin solucion',
+        'matriz': [[1, 1, 1, 1], [2, 2, 2, 3], [3, 3, 3, 4]],
+        'descripcion': 'Sistema inconsistente (ecuaciones contradictorias)'
+    },
+    # Infinitas soluciones: las ecuaciones son dependientes (una es
+    # combinacion lineal de las otras). Al reducir quedan filas de ceros.
+    'infinitas': {
+        'nombre': 'Infinitas soluciones',
+        'matriz': [[1, 1, 1, 1], [2, 2, 2, 2], [3, 3, 3, 3]],
+        'descripcion': 'Sistema indeterminado (ecuaciones dependientes)'
+    }
+}
+
+
+# ---------------------------------------------------------------------------
+# Ejecucion directa (prueba del modulo)
+# ---------------------------------------------------------------------------
+# Si ejecutamos este archivo directamente (no como modulo importado),
+# se corren los tres ejemplos como prueba automatica para verificar
+# que todo funciona correctamente.
+
+if __name__ == '__main__':
+    print("=== Prueba del modulo gauss_jordan.py ===\n")
+
+    for nombre, ejemplo in EJEMPLOS.items():
+        print(f"--- {ejemplo['nombre']} ---")
+        resultado = resolver_sistema(ejemplo['matriz'])
+        print(f"  Tipo: {resultado['tipo']}")
+        print(f"  Pasos: {len(resultado['pasos'])}")
+        print(f"  Determinante: {resultado['analisis']['determinante']}")
+
+        # Si hay solucion unica, mostrar los valores y verificar con numpy
+        if 'valores' in resultado:
+            v = resultado['valores']
+            print(f"  x = {v['x']}, y = {v['y']}, z = {v['z']}")
+
+            # Verificacion usando multiplicacion matricial A*x = b
+            verif = verificar_solucion_numpy(ejemplo['matriz'], v)
+            print(f"  Verificacion numpy: {'OK' if verif['verificado'] else 'FALLO'}")
+        print()
+        
+"""
+Interfaz grafica de la calculadora
+calculadora.py
+==============
+Aplicacion de escritorio -- Calculadora Gauss-Jordan 3x3.
+
+Ventana flotante con tema oscuro moderno usando customtkinter.
+El calculo matematico se realiza con numpy y sympy a traves
+del modulo gauss_jordan.py.
+
+Librerias utilizadas:
+    - customtkinter: interfaz grafica moderna con tema oscuro nativo
+    - tkinter: base de la GUI (libreria estandar, requerida por customtkinter)
+    - numpy: operaciones matriciales (via gauss_jordan.py)
+    - sympy: matematica simbolica (via gauss_jordan.py)
+    - fractions: fracciones racionales (via gauss_jordan.py)
+    - os, sys: gestion del sistema
+    - textwrap: formateo de texto largo
+
+Proyecto educativo -- Algebra Lineal
+"""
+
+# --- Importaciones ---
+
+# customtkinter es una libreria que extiende tkinter con un aspecto
+# visual moderno (bordes redondeados, tema oscuro, colores personalizables).
+# Se usa como "ctk" por comodidad.
+import customtkinter as ctk
+
+# tkinter es la libreria estandar de Python para interfaces graficas.
+# customtkinter la usa internamente, pero necesitamos importar tkinter
+# directamente para usar el Canvas (que customtkinter no reemplaza).
+import tkinter as tk
+from tkinter import font as tkfont
+
+# os y sys se usan para operaciones del sistema operativo (rutas, etc.)
+import os
+import sys
+
+# textwrap permite formatear texto largo en lineas de ancho controlado
+import textwrap
+
+# Importamos las funciones y datos que necesitamos del modulo gauss_jordan.py:
+#   - resolver_sistema: funcion principal que ejecuta Gauss-Jordan
+#   - verificar_solucion_numpy: funcion para comprobar la solucion
+#   - formato_numero: convierte numeros a texto legible (enteros, fracciones)
+#   - EJEMPLOS: diccionario con los 3 sistemas de ejemplo predefinidos
+from gauss_jordan import (
+    resolver_sistema,
+    verificar_solucion_numpy,
+    formato_numero,
+    EJEMPLOS
+)
+
+
+# ---------------------------------------------------------------------------
+# Paleta de colores (tema oscuro, acentos naranjas)
+# ---------------------------------------------------------------------------
+# Todos los colores de la interfaz estan centralizados en este diccionario.
+# Esto permite cambiar el aspecto visual completo modificando un solo lugar.
+# Los colores siguen la convencion de temas oscuros: fondos con tonos muy
+# oscuros, texto en tonos claros, y acentos en naranja para resaltar.
+
+COLORS = {
+    'bg':           '#0d1117',   # fondo principal (el mas oscuro)
+    'card':         '#161b22',   # fondo de tarjetas (ligeramente mas claro)
+    'card_border':  '#21262d',   # borde de tarjetas
+    'surface':      '#0d1117',   # inputs y superficies hundidas
+    'text':         '#c9d1d9',   # texto normal (gris claro)
+    'text_bright':  '#e6edf3',   # texto destacado (casi blanco)
+    'text_dim':     '#8b949e',   # texto secundario (gris medio)
+    'text_muted':   '#484f58',   # texto muy sutil (para separadores, decoracion)
+    'accent':       '#d4943a',   # naranja principal (color de acento)
+    'accent_hover': '#e8a838',   # naranja mas claro (cuando el raton pasa encima)
+    'green':        '#238636',   # verde para indicar exito
+    'green_text':   '#3fb950',   # texto verde
+    'red':          '#da3633',   # rojo para indicar error
+    'red_text':     '#f85149',   # texto rojo
+    'input_border': '#30363d',   # borde de campos de entrada
+    'separator':    '#21262d',   # lineas divisorias horizontales
+    'hl_bg':        '#2a2217',   # fondo de celdas resaltadas en la matriz
+}
+
+
+# ---------------------------------------------------------------------------
+# Configuracion de customtkinter
+# ---------------------------------------------------------------------------
+# Estas dos lineas configuran el aspecto global de customtkinter.
+# "dark" activa el tema oscuro, y "dark-blue" es el tema base de colores
+# (que luego sobreescribimos con nuestra paleta COLORS).
+
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme("dark-blue")
+
+
+# ---------------------------------------------------------------------------
+# Clase principal: CalculadoraApp
+# ---------------------------------------------------------------------------
+# Esta clase es la ventana completa de la aplicacion. Hereda de ctk.CTk,
+# que es el equivalente de tkinter.Tk pero con las mejoras visuales de
+# customtkinter. Contiene toda la interfaz: inputs, botones, area de
+# resultados, y la logica para conectar la interfaz con el modulo solver.
+#
+# La estructura de la interfaz es vertical (de arriba a abajo):
+#   1. Header (titulo y descripcion)
+#   2. Instrucciones (formato de entrada)
+#   3. Ejemplos (botones para cargar sistemas predefinidos)
+#   4. Ecuaciones (campos de entrada para coeficientes)
+#   5. Resultados (se genera dinamicamente al resolver)
+#   6. Footer (nota educativa)
+
+class CalculadoraApp(ctk.CTk):
+    """
+    Ventana principal de la calculadora Gauss-Jordan 3x3.
+    Interfaz de escritorio con tema oscuro y acentos naranjas.
+    """
+
+    def __init__(self):
+        # Llamar al constructor de ctk.CTk (inicializa la ventana base)
+        super().__init__()
+
+        # --- Configurar propiedades de la ventana ---
+        self.title("Calculadora Gauss-Jordan 3x3")
+        # Tamano inicial de la ventana (ancho x alto en pixeles)
+        self.geometry("920x740")
+        # Tamano minimo permitido (para que no se encoja demasiado)
+        self.minsize(780, 600)
+        # Color de fondo de la ventana
+        self.configure(fg_color=COLORS['bg'])
+
+        # --- Centrar la ventana en la pantalla del usuario ---
+        # update_idletasks() fuerza la actualizacion del layout para obtener
+        # las dimensiones reales de la pantalla
+        self.update_idletasks()
+        w, h = 920, 740
+        # Calculamos las coordenadas x, y para que la ventana quede centrada
+        x = (self.winfo_screenwidth() // 2) - (w // 2)
+        y = (self.winfo_screenheight() // 2) - (h // 2)
+        self.geometry(f"{w}x{h}+{x}+{y}")
+
+        # Inicializar las fuentes tipograficas
+        self._init_fonts()
+
+        # Diccionario donde se almacenan todos los campos de entrada (inputs).
+        # Las claves son strings como "a11", "a12", "b1", etc.
+        # Los valores son los widgets CTkEntry correspondientes.
+        self.inputs = {}
+
+        # Construir toda la interfaz grafica
+        self._build_ui()
+
+    # ===================================================================
+    # INICIALIZACION DE FUENTES
+    # ===================================================================
+
+    def _init_fonts(self):
+        """
+        Define todas las fuentes usadas en la interfaz.
+
+        Se crean como atributos de la instancia para reutilizarlas en
+        los distintos widgets. CTkFont es el equivalente de tkinter.font
+        pero adaptado a customtkinter.
+
+        Se usan dos familias principales:
+            - "Segoe UI": para textos normales (limpia y legible)
+            - "Consolas": monoespaciada, para numeros y operaciones matematicas
+              (todos los caracteres tienen el mismo ancho, alineando la matriz)
+        """
+        self.font_title    = ctk.CTkFont(family="Segoe UI", size=22, weight="bold")
+        self.font_subtitle = ctk.CTkFont(family="Segoe UI", size=13)
+        self.font_section  = ctk.CTkFont(family="Consolas", size=12, weight="bold")
+        self.font_body     = ctk.CTkFont(family="Segoe UI", size=13)
+        self.font_small    = ctk.CTkFont(family="Segoe UI", size=12)
+        self.font_mono     = ctk.CTkFont(family="Consolas", size=13)
+        self.font_mono_sm  = ctk.CTkFont(family="Consolas", size=12)
+        self.font_var      = ctk.CTkFont(family="Segoe UI", size=14, weight="bold")
+        self.font_btn      = ctk.CTkFont(family="Segoe UI", size=14, weight="bold")
+        self.font_badge    = ctk.CTkFont(family="Consolas", size=11, weight="bold")
+        self.font_paso_t   = ctk.CTkFont(family="Segoe UI", size=13, weight="bold")
+        self.font_result_t = ctk.CTkFont(family="Segoe UI", size=15, weight="bold")
+        self.font_cell     = ctk.CTkFont(family="Consolas", size=14)
+
+    # ===================================================================
+    # CONSTRUCCION DE LA INTERFAZ
+    # ===================================================================
+    # La interfaz se construye por partes: header, instrucciones, ejemplos,
+    # ecuaciones, resultados y footer. Cada seccion tiene su propio metodo
+    # _build_xxx() para mantener el codigo organizado.
+
+    def _build_ui(self):
+        """
+        Construye toda la interfaz de la ventana.
+
+        Crea un frame scrollable (con barra de desplazamiento) que contiene
+        todos los componentes. El scroll es necesario porque los pasos del
+        procedimiento pueden ser largos y ocupar mas espacio del visible.
+        """
+        # Frame scrollable: es el contenedor principal con barra de scroll.
+        # Todo lo que se agrega dentro de este frame puede desplazarse
+        # verticalmente si el contenido excede el tamano de la ventana.
+        self.main_scroll = ctk.CTkScrollableFrame(
+            self,
+            fg_color=COLORS['bg'],
+            scrollbar_button_color=COLORS['card_border'],
+            scrollbar_button_hover_color=COLORS['accent']
+        )
+        self.main_scroll.pack(fill="both", expand=True, padx=0, pady=0)
+
+        # Contenedor interno: agrega margenes laterales al contenido.
+        # "transparent" hace que herede el color del padre (main_scroll).
+        self.content = ctk.CTkFrame(self.main_scroll, fg_color="transparent")
+        self.content.pack(fill="x", expand=True, padx=32, pady=(32, 40))
+
+        # Construir cada seccion de la interfaz en orden
+        self._build_header()
+        self._build_instrucciones()
+        self._build_ejemplos()
+        self._build_ecuaciones()
+
+        # Area de resultados: inicialmente vacia, se llena al resolver.
+        # Los widgets de resultado se crean dinamicamente y se colocan aqui.
+        self.resultado_frame = ctk.CTkFrame(self.content, fg_color="transparent")
+        self.resultado_frame.pack(fill="x", pady=(0, 0))
+
+        self._build_footer()
+
+    def _build_header(self):
+        """
+        Construye el header de la ventana con barra naranja, titulo y descripcion.
+
+        La barra vertical naranja a la izquierda del titulo es un elemento
+        puramente decorativo que da identidad visual a la aplicacion.
+        """
+        header = ctk.CTkFrame(self.content, fg_color="transparent")
+        header.pack(fill="x", pady=(0, 28))
+
+        # Fila horizontal para la barra naranja + titulo
+        row = ctk.CTkFrame(header, fg_color="transparent")
+        row.pack(fill="x")
+
+        # Barra vertical naranja decorativa (4px de ancho, 32px de alto)
+        bar = ctk.CTkFrame(row, fg_color=COLORS['accent'], width=4, height=32,
+                           corner_radius=2)
+        bar.pack(side="left", padx=(0, 12))
+        bar.pack_propagate(False)  # Evitar que el frame se redimensione
+
+        # Titulo principal
+        title = ctk.CTkLabel(row, text="Calculadora Gauss-Jordan 3x3",
+                             font=self.font_title, text_color=COLORS['text_bright'])
+        title.pack(side="left")
+
+        # Descripcion breve debajo del titulo
+        desc = ctk.CTkLabel(
+            header,
+            text="Resuelve sistemas de 3 ecuaciones lineales con 3 incognitas "
+                 "mostrando el procedimiento completo paso a paso.",
+            font=self.font_subtitle, text_color=COLORS['text_dim'],
+            anchor="w", justify="left"
+        )
+        desc.pack(fill="x", pady=(8, 0), padx=(16, 0))
+
+    def _build_instrucciones(self):
+        """
+        Tarjeta de instrucciones que muestra el formato de ecuacion esperado.
+
+        Explica al usuario como debe ingresar los coeficientes y muestra
+        un ejemplo del formato "a1*x + a2*y + a3*z = b" dentro de un
+        recuadro con fuente monoespaciada.
+        """
+        # Crear una tarjeta (frame con fondo oscuro y borde)
+        card = self._make_card(self.content)
+
+        # Titulo de la tarjeta
+        lbl_title = ctk.CTkLabel(card, text="Instrucciones",
+                                 font=ctk.CTkFont(family="Segoe UI", size=16, weight="bold"),
+                                 text_color=COLORS['text_bright'], anchor="w")
+        lbl_title.pack(fill="x", pady=(0, 8))
+
+        # Texto de instrucciones
+        lbl_desc = ctk.CTkLabel(
+            card, text="Ingrese los coeficientes de cada ecuacion en el formato:",
+            font=self.font_small, text_color=COLORS['text_dim'], anchor="w"
+        )
+        lbl_desc.pack(fill="x")
+
+        # Recuadro con el formato de ecuacion (fuente monoespaciada naranja)
+        fmt_frame = ctk.CTkFrame(card, fg_color=COLORS['surface'],
+                                 border_width=1, border_color=COLORS['card_border'],
+                                 corner_radius=6)
+        fmt_frame.pack(anchor="w", pady=(6, 8))
+
+        fmt_lbl = ctk.CTkLabel(fmt_frame, text="a1*x + a2*y + a3*z = b",
+                               font=self.font_mono, text_color=COLORS['accent'])
+        fmt_lbl.pack(padx=14, pady=4)
+
+        # Texto adicional explicando que son a1, a2, a3 y b
+        lbl_extra = ctk.CTkLabel(
+            card,
+            text="Donde a1, a2, a3 son los coeficientes y b es el termino "
+                 "independiente. Puede usar numeros enteros o decimales.",
+            font=self.font_small, text_color=COLORS['text_dim'],
+            anchor="w", justify="left", wraplength=700
+        )
+        lbl_extra.pack(fill="x")
+
+    def _build_ejemplos(self):
+        """
+        Fila de botones para cargar ejemplos predefinidos.
+
+        Cada boton carga un sistema de ejemplo diferente en los inputs:
+            - Solucion unica (sistema con determinante != 0)
+            - Sin solucion (sistema inconsistente)
+            - Infinitas soluciones (sistema indeterminado)
+        """
+        row = ctk.CTkFrame(self.content, fg_color="transparent")
+        row.pack(fill="x", pady=(0, 16))
+
+        lbl = ctk.CTkLabel(row, text="Cargar ejemplo:",
+                           font=self.font_small, text_color=COLORS['text_dim'])
+        lbl.pack(side="left", padx=(0, 10))
+
+        # Definir los botones: (texto visible, clave del ejemplo en EJEMPLOS)
+        botones = [
+            ("Solucion unica", "unica"),
+            ("Sin solucion", "ninguna"),
+            ("Infinitas soluciones", "infinitas")
+        ]
+        for nombre, key in botones:
+            # Cada boton llama a _cargar_ejemplo con su clave correspondiente.
+            # lambda k=key captura el valor actual de 'key' para cada iteracion
+            # (sin esto, todos los botones usarian el ultimo valor de 'key').
+            btn = ctk.CTkButton(
+                row, text=nombre, font=self.font_small,
+                fg_color="transparent",
+                border_width=1, border_color=COLORS['input_border'],
+                text_color=COLORS['text'],
+                hover_color=COLORS['card'],
+                corner_radius=6, height=32, width=150,
+                command=lambda k=key: self._cargar_ejemplo(k)
+            )
+            btn.pack(side="left", padx=(0, 8))
+
+    def _build_ecuaciones(self):
+        """
+        Construye la tarjeta principal con los campos de entrada del sistema.
+
+        Crea 3 filas de inputs, una por ecuacion. Cada fila tiene:
+            - 3 campos para los coeficientes (a_i1, a_i2, a_i3)
+            - Etiquetas de las variables (x, y, z) y operadores (+, =)
+            - 1 campo para el termino independiente (b_i)
+
+        Los campos se almacenan en self.inputs con claves como "a11", "a23", "b2"
+        para poder acceder a ellos al momento de leer los valores.
+
+        Al final se agregan los botones "Resolver sistema" y "Limpiar".
+        """
+        card = self._make_card(self.content)
+
+        # Titulo de la seccion
+        header = ctk.CTkLabel(card, text="SISTEMA DE ECUACIONES",
+                              font=self.font_section,
+                              text_color=COLORS['text_bright'], anchor="w")
+        header.pack(fill="x", pady=(0, 16))
+
+        # Etiquetas descriptivas para cada ecuacion
+        labels = ["Primera ecuacion", "Segunda ecuacion", "Tercera ecuacion"]
+
+        # Crear los campos de entrada para las 3 ecuaciones
+        for i, label_text in enumerate(labels):
+            # Etiqueta "Primera ecuacion", "Segunda ecuacion", etc.
+            lbl = ctk.CTkLabel(card, text=label_text, font=self.font_small,
+                               text_color=COLORS['text_dim'], anchor="w")
+            lbl.pack(fill="x", pady=(0 if i == 0 else 12, 6))
+
+            # Fila horizontal que contiene los inputs y etiquetas
+            row = ctk.CTkFrame(card, fg_color="transparent")
+            row.pack(fill="x")
+
+            variables = ['x', 'y', 'z']
+            # Generar claves para los coeficientes: "a11", "a12", "a13", etc.
+            coef_keys = [f"a{i+1}{j+1}" for j in range(3)]
+
+            # Crear los 3 campos de coeficientes con sus etiquetas de variable
+            for j in range(3):
+                # Campo de entrada para el coeficiente
+                inp = ctk.CTkEntry(
+                    row, width=60, height=34, font=self.font_mono,
+                    fg_color=COLORS['surface'],
+                    border_color=COLORS['input_border'],
+                    text_color=COLORS['text_bright'],
+                    placeholder_text="0",  # texto guia cuando el campo esta vacio
+                    placeholder_text_color=COLORS['text_muted'],
+                    corner_radius=6, justify="center"
+                )
+                inp.pack(side="left", padx=(0, 4))
+                # Guardar referencia al input en el diccionario
+                self.inputs[coef_keys[j]] = inp
+
+                # Etiqueta de la variable (x, y, z)
+                var_lbl = ctk.CTkLabel(row, text=variables[j],
+                                       font=self.font_var,
+                                       text_color=COLORS['text_bright'])
+                var_lbl.pack(side="left", padx=(0, 8))
+
+                # Signo "+" entre coeficientes (no despues del ultimo)
+                if j < 2:
+                    op_lbl = ctk.CTkLabel(row, text="+", font=self.font_body,
+                                          text_color=COLORS['text_muted'])
+                    op_lbl.pack(side="left", padx=(0, 8))
+
+            # Signo "=" antes del termino independiente
+            eq_lbl = ctk.CTkLabel(row, text="=", font=self.font_body,
+                                  text_color=COLORS['text_muted'])
+            eq_lbl.pack(side="left", padx=(8, 8))
+
+            # Campo de entrada para el termino independiente (b_i)
+            inp_b = ctk.CTkEntry(
+                row, width=60, height=34, font=self.font_mono,
+                fg_color=COLORS['surface'],
+                border_color=COLORS['input_border'],
+                text_color=COLORS['text_bright'],
+                placeholder_text="0",
+                placeholder_text_color=COLORS['text_muted'],
+                corner_radius=6, justify="center"
+            )
+            inp_b.pack(side="left")
+            self.inputs[f"b{i+1}"] = inp_b
+
+        # --- Botones de accion ---
+        btn_row = ctk.CTkFrame(card, fg_color="transparent")
+        btn_row.pack(fill="x", pady=(20, 0))
+
+        # Boton "Resolver sistema": ejecuta el calculo al hacer clic.
+        # command=self._resolver conecta el boton con el metodo _resolver.
+        btn_resolver = ctk.CTkButton(
+            btn_row, text="Resolver sistema", font=self.font_btn,
+            fg_color=COLORS['accent'], hover_color=COLORS['accent_hover'],
+            text_color=COLORS['bg'], corner_radius=6,
+            height=38, width=170,
+            command=self._resolver
+        )
+        btn_resolver.pack(side="left", padx=(0, 10))
+
+        # Boton "Limpiar": vacia todos los campos y borra resultados.
+        # Tiene borde visible pero fondo transparente (estilo secundario).
+        btn_limpiar = ctk.CTkButton(
+            btn_row, text="Limpiar", font=self.font_btn,
+            fg_color="transparent",
+            border_width=1, border_color=COLORS['input_border'],
+            text_color=COLORS['text'], hover_color=COLORS['card'],
+            corner_radius=6, height=38, width=100,
+            command=self._limpiar
+        )
+        btn_limpiar.pack(side="left")
+
+    def _build_footer(self):
+        """
+        Footer con descripcion educativa sobre el metodo de Gauss-Jordan.
+
+        Aparece al final de la ventana, despues del area de resultados.
+        Incluye una linea separadora horizontal y dos parrafos descriptivos
+        con informacion sobre la herramienta y el metodo.
+        """
+        # Linea separadora horizontal (1px de alto)
+        sep = ctk.CTkFrame(self.content, fg_color=COLORS['separator'], height=1)
+        sep.pack(fill="x", pady=(24, 16))
+
+        # Textos del footer
+        for text in [
+            "Calculadora Gauss-Jordan 3x3 -- Herramienta educativa "
+            "para el estudio del algebra lineal.",
+            "El metodo de Gauss-Jordan transforma la matriz aumentada "
+            "del sistema en su forma escalonada reducida mediante "
+            "operaciones elementales de fila, obteniendo directamente "
+            "los valores de las incognitas."
+        ]:
+            lbl = ctk.CTkLabel(
+                self.content, text=text,
+                font=ctk.CTkFont(family="Segoe UI", size=11),
+                text_color=COLORS['text_muted'], anchor="w", justify="left",
+                wraplength=700
+            )
+            lbl.pack(fill="x", pady=(0, 4))
+
+    # ===================================================================
+    # UTILIDADES PARA CREAR TARJETAS
+    # ===================================================================
+    # Estos metodos crean los frames tipo "tarjeta" que se usan en toda
+    # la interfaz. Son contenedores con fondo oscuro, borde sutil y
+    # esquinas redondeadas, que agrupan el contenido visualmente.
+
+    def _make_card(self, parent):
+        """
+        Crea un frame tipo tarjeta con fondo oscuro y borde sutil.
+
+        Estructura:
+            outer (visible: fondo, borde, esquinas redondeadas)
+             -> inner (transparente: contiene el contenido real con padding)
+
+        Se devuelve 'inner' para que el contenido se agregue ahi.
+        La referencia a 'outer' se guarda en inner._outer_card por si
+        se necesita modificar el frame exterior despues.
+        """
+        # Frame exterior: es el que se ve (fondo, borde, esquinas)
+        outer = ctk.CTkFrame(
+            parent, fg_color=COLORS['card'],
+            border_width=1, border_color=COLORS['card_border'],
+            corner_radius=8
+        )
+        outer.pack(fill="x", pady=(0, 16))
+
+        # Frame interior: transparente, con padding para separar el
+        # contenido de los bordes de la tarjeta
+        inner = ctk.CTkFrame(outer, fg_color="transparent")
+        inner.pack(fill="both", expand=True, padx=28, pady=24)
+        inner._outer_card = outer  # Referencia al frame exterior
+        return inner
+
+    def _make_resultado_card(self, parent, border_left_color=None):
+        """
+        Crea una tarjeta para resultados con barra lateral de color.
+
+        Similar a _make_card, pero con la opcion de agregar una barra
+        vertical de color a la izquierda. El color de la barra indica
+        el tipo de resultado:
+            - Verde: solucion unica (exito)
+            - Rojo: sin solucion (error/inconsistente)
+            - Naranja: infinitas soluciones (indeterminado)
+
+        La barra es un frame delgado (3px) que se empaqueta al lado izquierdo.
+        """
+        outer = ctk.CTkFrame(
+            parent, fg_color=COLORS['surface'],
+            border_width=1, border_color=COLORS['card_border'],
+            corner_radius=8
+        )
+        outer.pack(fill="x", pady=(8, 0))
+
+        # Fila que contiene la barra de color (opcional) + contenido
+        row = ctk.CTkFrame(outer, fg_color="transparent")
+        row.pack(fill="x")
+
+        # Barra lateral de color (si se especifico un color)
+        if border_left_color:
+            bar = ctk.CTkFrame(row, fg_color=border_left_color, width=3,
+                               corner_radius=0)
+            bar.pack(side="left", fill="y")
+
+        # Contenido de la tarjeta
+        inner = ctk.CTkFrame(row, fg_color="transparent")
+        inner.pack(side="left", fill="x", expand=True, padx=24, pady=20)
+        inner._outer_card = outer
+        return inner
+
+    # ===================================================================
+    # ACCIONES: CARGAR EJEMPLO / LIMPIAR
+    # ===================================================================
+    # Estos metodos responden a los eventos de los botones de ejemplo
+    # y del boton "Limpiar".
+
+    def _cargar_ejemplo(self, tipo):
+        """
+        Carga los valores del ejemplo seleccionado en los campos de entrada.
+
+        Recibe el tipo de ejemplo ('unica', 'ninguna', 'infinitas') y
+        escribe los valores correspondientes de la matriz en cada input.
+
+        Primero limpia el contenido actual de cada campo con delete(),
+        y luego escribe el nuevo valor con insert().
+        """
+        ejemplo = EJEMPLOS[tipo]
+        matriz = ejemplo['matriz']  # Lista 3x4 con los valores
+
+        # Claves de los inputs de coeficientes, organizadas por ecuacion
+        keys_c = [
+            ['a11', 'a12', 'a13'],  # Primera ecuacion
+            ['a21', 'a22', 'a23'],  # Segunda ecuacion
+            ['a31', 'a32', 'a33']   # Tercera ecuacion
+        ]
+        keys_b = ['b1', 'b2', 'b3']  # Terminos independientes
+
+        # Escribir cada valor en su campo correspondiente
+        for i in range(3):
+            for j in range(3):
+                self.inputs[keys_c[i][j]].delete(0, "end")  # Limpiar campo
+                self.inputs[keys_c[i][j]].insert(0, str(matriz[i][j]))  # Escribir valor
+            self.inputs[keys_b[i]].delete(0, "end")
+            self.inputs[keys_b[i]].insert(0, str(matriz[i][3]))
+
+        # Limpiar el area de resultados (si habia un resultado anterior)
+        self._clear_resultados()
+
+    def _limpiar(self):
+        """
+        Limpia todos los inputs y resultados.
+
+        Recorre todos los campos del diccionario self.inputs y borra
+        su contenido. Tambien destruye los widgets de resultado.
+        """
+        for inp in self.inputs.values():
+            inp.delete(0, "end")
+        self._clear_resultados()
+
+    def _clear_resultados(self):
+        """
+        Destruye todos los widgets del area de resultados.
+
+        winfo_children() devuelve la lista de widgets hijos de
+        resultado_frame. destroy() elimina cada widget completamente
+        de la interfaz (libera memoria y espacio visual).
+        """
+        for w in self.resultado_frame.winfo_children():
+            w.destroy()
+
+    # ===================================================================
+    # LECTURA DE DATOS DE LOS INPUTS
+    # ===================================================================
+    # Estos metodos leen los valores ingresados por el usuario en los
+    # campos de texto y los convierten a numeros (floats) para construir
+    # la matriz 3x4 que necesita el solver.
+
+    def _obtener_matriz(self):
+        """
+        Lee los inputs y construye la matriz 3x4.
+
+        Recorre los 12 campos de entrada (9 coeficientes + 3 terminos
+        independientes) y convierte cada texto a un numero float.
+        Si algun campo tiene un valor invalido, muestra un error y
+        retorna None.
+
+        Returns:
+            lista 3x4 de floats, o None si hubo error de validacion
+        """
+        # Claves de los inputs de coeficientes, organizadas por ecuacion
+        keys_c = [
+            ['a11', 'a12', 'a13'],
+            ['a21', 'a22', 'a23'],
+            ['a31', 'a32', 'a33']
+        ]
+        keys_b = ['b1', 'b2', 'b3']
+        matriz = []
+
+        for i in range(3):
+            fila = []
+            # Leer los 3 coeficientes de esta ecuacion
+            for j in range(3):
+                val = self.inputs[keys_c[i][j]].get().strip()
+                num = self._parse_valor(val, i + 1)
+                if num is None:
+                    return None  # Hubo error de validacion
+                fila.append(num)
+            # Leer el termino independiente
+            num_b = self._parse_valor(self.inputs[keys_b[i]].get().strip(), i + 1)
+            if num_b is None:
+                return None
+            fila.append(num_b)
+            matriz.append(fila)
+
+        return matriz
+
+    def _parse_valor(self, val, ecuacion_num):
+        """
+        Convierte texto a float, soportando fracciones tipo '3/4'.
+
+        Casos:
+            - Texto vacio o None: se interpreta como 0.0
+            - Fraccion con '/': se divide numerador entre denominador
+            - Numero normal: se convierte directamente a float
+
+        Si la conversion falla (texto no numerico, division por cero),
+        muestra un error y retorna None.
+        """
+        # Campo vacio se interpreta como cero
+        if val == '' or val is None:
+            return 0.0
+        try:
+            # Si contiene '/', interpretarlo como fraccion
+            if '/' in val:
+                partes = val.split('/')
+                return float(partes[0]) / float(partes[1])
+            # Caso normal: convertir a float directamente
+            return float(val)
+        except (ValueError, ZeroDivisionError, IndexError):
+            # Mostrar error indicando en cual ecuacion esta el problema
+            self._mostrar_error(
+                f"Valor invalido en la ecuacion {ecuacion_num}. "
+                "Ingrese un numero o fraccion valida."
+            )
+            return None
+
+    # ===================================================================
+    # RESOLVER: LOGICA PRINCIPAL
+    # ===================================================================
+    # Este metodo se ejecuta cuando el usuario presiona "Resolver sistema".
+    # Conecta la lectura de inputs con el solver y el renderizado de resultados.
+
+    def _resolver(self):
+        """
+        Resuelve el sistema de ecuaciones usando gauss_jordan.py.
+
+        Flujo:
+            1. Lee los valores de los inputs y construye la matriz 3x4
+            2. Valida que no todo sea cero (sistema trivial)
+            3. Llama a resolver_sistema() del modulo gauss_jordan.py
+            4. Limpia los resultados anteriores
+            5. Muestra el resultado principal (tipo de solucion + valores)
+            6. Muestra los pasos del procedimiento
+            7. Muestra la interpretacion educativa
+        """
+        # Paso 1: Leer la matriz de los inputs
+        matriz = self._obtener_matriz()
+        if matriz is None:
+            return  # Hubo un error de validacion, ya se mostro el mensaje
+
+        # Paso 2: Verificar que no todo sea cero
+        todo_cero = all(abs(matriz[i][j]) < 1e-10 for i in range(3) for j in range(4))
+        if todo_cero:
+            self._mostrar_error("Todos los valores son cero. Ingrese un sistema valido.")
+            return
+
+        # Paso 3: Resolver el sistema llamando al modulo gauss_jordan.py
+        resultado = resolver_sistema(matriz)
+
+        # Pasos 4-7: Mostrar los resultados en la interfaz
+        self._clear_resultados()
+        self._mostrar_resultado(resultado)
+        self._mostrar_pasos(resultado['pasos'])
+        self._mostrar_interpretacion(resultado['tipo'], resultado.get('analisis'))
+
+    # ===================================================================
+    # RENDERIZADO: ERROR
+    # ===================================================================
+
+    def _mostrar_error(self, mensaje):
+        """
+        Muestra una tarjeta de error con barra lateral roja.
+
+        Primero limpia cualquier resultado anterior, luego crea una
+        tarjeta con borde rojo y el mensaje del error en texto rojo.
+        """
+        self._clear_resultados()
+        inner = self._make_resultado_card(self.resultado_frame,
+                                          border_left_color=COLORS['red'])
+        lbl = ctk.CTkLabel(inner, text=mensaje, font=self.font_body,
+                           text_color=COLORS['red_text'], anchor="w",
+                           justify="left", wraplength=700)
+        lbl.pack(fill="x")
+
+    # ===================================================================
+    # RENDERIZADO: RESULTADO PRINCIPAL
+    # ===================================================================
+    # Muestra la tarjeta principal con la solucion del sistema.
+    # El aspecto visual cambia segun el tipo de solucion.
+
+    def _mostrar_resultado(self, resultado):
+        """
+        Tarjeta principal con la solucion o diagnostico del sistema.
+
+        Segun el tipo de solucion, muestra:
+            - Solucion unica: los valores de x, y, z con barra verde
+            - Sin solucion: mensaje de inconsistencia con barra roja
+            - Infinitas soluciones: mensaje explicativo con barra naranja
+        """
+        tipo = resultado['tipo']
+
+        # Configuracion visual por tipo: (color barra, color titulo, texto titulo)
+        colors_map = {
+            'unica':    (COLORS['green'],  COLORS['green_text'], "Solucion unica encontrada"),
+            'ninguna':  (COLORS['red'],    COLORS['red_text'],   "Sistema sin solucion"),
+            'infinitas':(COLORS['accent'], COLORS['accent'],     "Sistema con infinitas soluciones"),
+        }
+        bar_color, titulo_color, titulo = colors_map[tipo]
+
+        # Crear la tarjeta con la barra de color correspondiente
+        inner = self._make_resultado_card(self.resultado_frame, bar_color)
+
+        # Titulo de la tarjeta (ej. "Solucion unica encontrada")
+        lbl_titulo = ctk.CTkLabel(inner, text=titulo, font=self.font_result_t,
+                                  text_color=titulo_color, anchor="w")
+        lbl_titulo.pack(fill="x")
+
+        # Contenido especifico segun el tipo de solucion
+        if tipo == 'unica' and 'valores' in resultado:
+            v = resultado['valores']
+
+            # Linea resumen: "x = 2, y = 3, z = -1"
+            lbl_desc = ctk.CTkLabel(
+                inner, text=f"x = {v['x']},  y = {v['y']},  z = {v['z']}",
+                font=self.font_small, text_color=COLORS['text_dim'], anchor="w"
+            )
+            lbl_desc.pack(fill="x", pady=(4, 10))
+
+            # Fila con los valores individuales destacados
+            vals_row = ctk.CTkFrame(inner, fg_color="transparent")
+            vals_row.pack(fill="x")
+
+            # Mostrar cada variable con su valor en formato: x = 2
+            for vn, vv in [('x', v['x']), ('y', v['y']), ('z', v['z'])]:
+                vf = ctk.CTkFrame(vals_row, fg_color="transparent")
+                vf.pack(side="left", padx=(0, 20))
+
+                # Nombre de la variable (naranja)
+                ctk.CTkLabel(vf, text=vn, font=self.font_mono,
+                             text_color=COLORS['accent']).pack(side="left")
+                # Signo igual (gris)
+                ctk.CTkLabel(vf, text=" = ", font=self.font_mono,
+                             text_color=COLORS['text_muted']).pack(side="left")
+                # Valor (blanco, negrita)
+                ctk.CTkLabel(vf, text=vv,
+                             font=ctk.CTkFont(family="Consolas", size=14, weight="bold"),
+                             text_color=COLORS['text_bright']).pack(side="left")
+
+        elif tipo == 'ninguna':
+            # Explicacion de por que no hay solucion
+            desc = (
+                "El sistema es inconsistente. Las ecuaciones son contradictorias "
+                "entre si, produciendo una fila de la forma [0 0 0 | c] con c "
+                "distinto de cero."
+            )
+            ctk.CTkLabel(inner, text=desc, font=self.font_small,
+                         text_color=COLORS['text_dim'], anchor="w",
+                         justify="left", wraplength=680).pack(fill="x", pady=(4, 0))
+        else:
+            # Explicacion de infinitas soluciones
+            desc = (
+                "El sistema es indeterminado. Existen infinitos conjuntos de "
+                "valores (x, y, z) que satisfacen el sistema. La solucion "
+                "depende de uno o mas parametros libres."
+            )
+            ctk.CTkLabel(inner, text=desc, font=self.font_small,
+                         text_color=COLORS['text_dim'], anchor="w",
+                         justify="left", wraplength=680).pack(fill="x", pady=(4, 0))
+
+    # ===================================================================
+    # RENDERIZADO: PASOS DEL PROCEDIMIENTO
+    # ===================================================================
+    # Cada paso del metodo Gauss-Jordan se muestra como una tarjeta
+    # individual con: numero de paso, titulo, operacion, explicacion
+    # y la matriz en su estado actual.
+
+    def _mostrar_pasos(self, pasos):
+        """
+        Renderiza la lista completa de pasos del procedimiento.
+
+        Recorre la lista de pasos que genero el solver y crea una
+        tarjeta visual para cada uno.
+        """
+        for paso in pasos:
+            self._render_paso(paso)
+
+    def _render_paso(self, paso):
+        """
+        Renderiza un paso individual del procedimiento.
+
+        Cada tarjeta de paso contiene:
+            - Badge con el numero de paso (ej. "PASO 1")
+            - Titulo descriptivo (ej. "Intercambiamos F1 con F3")
+            - Recuadro con la operacion matematica (ej. "F1 <-> F3")
+            - Explicacion educativa detallada
+            - Representacion visual de la matriz con celdas resaltadas
+        """
+        # Tarjeta exterior del paso
+        outer = ctk.CTkFrame(
+            self.resultado_frame, fg_color=COLORS['card'],
+            border_width=1, border_color=COLORS['card_border'],
+            corner_radius=8
+        )
+        outer.pack(fill="x", pady=(12, 0))
+
+        # Contenido interior con padding
+        inner = ctk.CTkFrame(outer, fg_color="transparent")
+        inner.pack(fill="both", expand=True, padx=28, pady=24)
+
+        # --- Header del paso: badge + titulo ---
+        header_row = ctk.CTkFrame(inner, fg_color="transparent")
+        header_row.pack(fill="x", pady=(0, 10))
+
+        # Badge: recuadro pequeno con "PASO N" en naranja
+        badge = ctk.CTkFrame(header_row, fg_color="transparent",
+                             border_width=1, border_color=COLORS['accent'],
+                             corner_radius=4)
+        badge.pack(side="left", padx=(0, 10))
+
+        ctk.CTkLabel(badge, text=f"PASO {paso['num'] + 1}",
+                     font=self.font_badge,
+                     text_color=COLORS['accent']).pack(padx=8, pady=2)
+
+        # Titulo del paso (describe que operacion se hizo)
+        ctk.CTkLabel(header_row, text=paso['titulo'],
+                     font=self.font_paso_t,
+                     text_color=COLORS['text_bright'],
+                     anchor="w").pack(side="left", fill="x")
+
+        # --- Operacion en recuadro monoespaciado (ej. "F1 = F1 * 1/3") ---
+        if paso.get('operacion'):
+            op_frame = ctk.CTkFrame(inner, fg_color=COLORS['surface'],
+                                    border_width=1, border_color=COLORS['input_border'],
+                                    corner_radius=6)
+            op_frame.pack(anchor="w", pady=(0, 8))
+
+            ctk.CTkLabel(op_frame, text=paso['operacion'],
+                         font=self.font_mono,
+                         text_color=COLORS['accent']).pack(padx=12, pady=4)
+
+        # --- Explicacion detallada ---
+        if paso.get('explicacion'):
+            ctk.CTkLabel(inner, text=paso['explicacion'],
+                         font=self.font_small, text_color=COLORS['text_dim'],
+                         anchor="w", justify="left",
+                         wraplength=700).pack(fill="x", pady=(0, 12))
+
+        # --- Representacion visual de la matriz ---
+        if paso.get('matriz'):
+            self._render_matriz(inner, paso['matriz'], paso.get('highlights', []))
+
+    def _render_matriz(self, parent, matriz, highlights):
+        """
+        Renderiza la matriz 3x4 con corchetes, separador naranja y
+        celdas resaltadas.
+
+        La matriz se dibuja como una grilla de celdas con:
+            - Corchetes izquierdo y derecho dibujados con Canvas de tkinter
+              (customtkinter no tiene un widget de Canvas propio)
+            - Separador vertical naranja entre coeficientes e independientes
+            - Celdas resaltadas en naranja para las filas modificadas
+
+        Estructura visual:
+            [ a11  a12  a13 | b1 ]
+            [ a21  a22  a23 | b2 ]
+            [ a31  a32  a33 | b3 ]
+
+        Args:
+            parent: widget padre donde colocar la matriz
+            matriz: lista 3x4 con los valores numericos
+            highlights: lista de diccionarios indicando celdas a resaltar
+        """
+        # Convertir la lista de highlights a un diccionario por coordenada
+        # para busqueda rapida: {"0,1": "highlighted", "0,2": "highlighted", ...}
+        hl = {}
+        for h in highlights:
+            hl[f"{h['row']},{h['col']}"] = h.get('type', 'highlighted')
+
+        # Frame contenedor de toda la matriz
+        mframe = ctk.CTkFrame(parent, fg_color="transparent")
+        mframe.pack(anchor="w", pady=(0, 4))
+
+        # Frame que agrupa corchetes + celdas + separador
+        grid_outer = ctk.CTkFrame(mframe, fg_color="transparent")
+        grid_outer.pack(side="left")
+
+        # --- Corchete izquierdo ---
+        # Se dibuja con Canvas de tkinter: una linea en forma de "["
+        # Canvas no existe en customtkinter, por eso usamos tk.Canvas
+        bl = tk.Canvas(grid_outer, width=8, height=96,
+                       bg=COLORS['card'], highlightthickness=0)
+        bl.pack(side="left", padx=(0, 2))
+        # Dibuja 3 segmentos: trazo superior horizontal, vertical, inferior horizontal
+        bl.create_line(7, 2, 2, 2, 2, 94, 7, 94,
+                       fill=COLORS['text_muted'], width=2)
+
+        # --- Columnas de coeficientes (3 columnas: x, y, z) ---
+        coef_f = ctk.CTkFrame(grid_outer, fg_color="transparent")
+        coef_f.pack(side="left")
+
+        for i in range(3):      # Filas (ecuaciones)
+            for j in range(3):  # Columnas (coeficientes)
+                key = f"{i},{j}"
+                val = formato_numero(matriz[i][j])  # Formato legible
+                is_hl = key in hl  # Esta celda esta resaltada?
+
+                # Celda individual con tamano fijo
+                cell = ctk.CTkFrame(coef_f, corner_radius=3, width=56, height=30,
+                                    fg_color=COLORS['hl_bg'] if is_hl else "transparent")
+                cell.grid(row=i, column=j, padx=1, pady=1)
+                cell.grid_propagate(False)  # No cambiar tamano por el contenido
+
+                # Valor centrado dentro de la celda
+                ctk.CTkLabel(cell, text=val, font=self.font_cell,
+                             text_color=COLORS['accent'] if is_hl else COLORS['text'],
+                             anchor="center").place(relx=0.5, rely=0.5, anchor="center")
+
+        # --- Separador vertical naranja ---
+        # Linea vertical que separa visualmente los coeficientes
+        # de los terminos independientes (la "|" de [A | b])
+        sep = tk.Canvas(grid_outer, width=6, height=96,
+                        bg=COLORS['card'], highlightthickness=0)
+        sep.pack(side="left", padx=(4, 4))
+        sep.create_line(3, 4, 3, 92, fill=COLORS['accent'], width=1)
+
+        # --- Columna de terminos independientes (1 columna) ---
+        term_f = ctk.CTkFrame(grid_outer, fg_color="transparent")
+        term_f.pack(side="left")
+
+        for i in range(3):
+            key = f"{i},3"
+            val = formato_numero(matriz[i][3])
+            is_hl = key in hl
+
+            cell = ctk.CTkFrame(term_f, corner_radius=3, width=56, height=30,
+                                fg_color=COLORS['hl_bg'] if is_hl else "transparent")
+            cell.grid(row=i, column=0, padx=1, pady=1)
+            cell.grid_propagate(False)
+
+            ctk.CTkLabel(cell, text=val, font=self.font_cell,
+                         text_color=COLORS['accent'] if is_hl else COLORS['text'],
+                         anchor="center").place(relx=0.5, rely=0.5, anchor="center")
+
+        # --- Corchete derecho ---
+        # Dibujado con Canvas: una linea en forma de "]"
+        br = tk.Canvas(grid_outer, width=8, height=96,
+                       bg=COLORS['card'], highlightthickness=0)
+        br.pack(side="left", padx=(2, 0))
+        br.create_line(1, 2, 6, 2, 6, 94, 1, 94,
+                       fill=COLORS['text_muted'], width=2)
+
+    # ===================================================================
+    # RENDERIZADO: INTERPRETACION EDUCATIVA
+    # ===================================================================
+    # Al final de los pasos, se muestra una tarjeta con la interpretacion
+    # del resultado: que significa geometricamente, por que ocurre, y los
+    # datos algebraicos del sistema (determinante, rangos).
+
+    def _mostrar_interpretacion(self, tipo, analisis):
+        """
+        Tarjeta de interpretacion educativa con datos algebraicos del sistema.
+
+        Muestra parrafos explicativos adaptados al tipo de solucion,
+        seguidos de los datos numericos (determinante, rangos) calculados
+        por sympy en gauss_jordan.py.
+        """
+        outer = ctk.CTkFrame(
+            self.resultado_frame, fg_color=COLORS['card'],
+            border_width=1, border_color=COLORS['card_border'],
+            corner_radius=8
+        )
+        outer.pack(fill="x", pady=(16, 0))
+
+        inner = ctk.CTkFrame(outer, fg_color="transparent")
+        inner.pack(fill="both", expand=True, padx=28, pady=24)
+
+        # Titulo de la seccion
+        ctk.CTkLabel(inner, text="Interpretacion del resultado",
+                     font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+                     text_color=COLORS['text_bright'], anchor="w").pack(fill="x", pady=(0, 10))
+
+        # Textos explicativos segun el tipo de solucion.
+        # Cada tipo tiene 3 parrafos: algebraico, geometrico, y pratico.
+        textos = {
+            'unica': [
+                "El sistema tiene una solucion unica. La matriz fue reducida "
+                "exitosamente a la forma escalonada reducida (identidad en la "
+                "parte de coeficientes).",
+                "Geometricamente, los tres planos se intersectan en exactamente "
+                "un punto del espacio tridimensional.",
+                "Sustituya los valores en las ecuaciones originales para verificar."
+            ],
+            'ninguna': [
+                "El sistema no tiene solucion. Aparecio una fila [0 0 0 | c] con "
+                "c distinto de cero, equivalente a 0 = c (imposible).",
+                "Geometricamente, los tres planos no tienen punto en comun.",
+                "Las ecuaciones del sistema son contradictorias."
+            ],
+            'infinitas': [
+                "El sistema tiene infinitas soluciones. La matriz reducida contiene "
+                "filas de ceros, indicando ecuaciones dependientes.",
+                "Geometricamente, los planos se intersectan en una linea o coinciden.",
+                "La solucion depende de parametros libres."
+            ]
+        }
+
+        # Renderizar cada parrafo
+        for parrafo in textos.get(tipo, []):
+            ctk.CTkLabel(inner, text=parrafo, font=self.font_small,
+                         text_color=COLORS['text_dim'], anchor="w",
+                         justify="left", wraplength=700).pack(fill="x", pady=(0, 6))
+
+        # --- Datos algebraicos (determinante y rangos) ---
+        # Se muestran solo si el analisis esta disponible (siempre deberia estarlo)
+        if analisis:
+            # Linea separadora
+            ctk.CTkFrame(inner, fg_color=COLORS['separator'],
+                         height=1).pack(fill="x", pady=(8, 10))
+
+            # Linea con determinante y rangos en fuente monoespaciada
+            info = (
+                f"Determinante: {analisis['determinante']}   |   "
+                f"Rango coeficientes: {analisis['rango_coeficientes']}   |   "
+                f"Rango aumentada: {analisis['rango_aumentada']}"
+            )
+            ctk.CTkLabel(inner, text=info, font=self.font_mono_sm,
+                         text_color=COLORS['text_muted'],
+                         anchor="w").pack(fill="x")
+
+
+# ---------------------------------------------------------------------------
+# Punto de entrada
+# ---------------------------------------------------------------------------
+# Cuando ejecutamos este archivo (python3 calculadora.py), se crea la
+# ventana de la aplicacion y se inicia el bucle principal de tkinter.
+# mainloop() mantiene la ventana abierta y escuchando eventos (clics,
+# teclas, etc.) hasta que el usuario la cierre.
+
+def main():
+    """Inicia la aplicacion de escritorio."""
+    app = CalculadoraApp()
+    app.mainloop()
+
+
+# __name__ == '__main__' se cumple solo cuando ejecutamos el archivo
+# directamente (no cuando se importa como modulo desde otro archivo).
+if __name__ == '__main__':
+    main()
+
